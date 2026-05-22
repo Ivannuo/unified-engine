@@ -1,31 +1,28 @@
 #!/usr/bin/env python3
-"""
-Llama-3.2-1B inference on accelerator: prefill + decode.
+"""Llama-3.2-1B inference on accelerator: prefill + decode.
 
-  - Config from llama3.2_1b_config.json; weights from a single bin (see below).
-  - Prefill: compiled each run. Decoder: if llama3.2_1b_bin/decoder_program.bin and
-    llama3.2_1b_bin/decoder_program.json exist, skip decoder compile and load
-    program sizes from meta; otherwise compile and write the bin + meta.
-  - Run prefill then decode loop.
+First run produces two bin files under ``llama3.2_1b_bin/``:
+  * ``weights_llama3.2_1b_hf.bin``      — IF4-quantized weights + bf16 embedding
+  * ``llama3.2_1b_instruction.bin``     — unified PBI-compressed bin holding all
+                                          prefill buckets followed by all decoder
+                                          buckets, with a ``.json`` meta listing
+                                          per-bucket offsets and total FLOPs.
 
-Architecture differences vs Gemma3:
-  - No per-head Q/K normalization (q_norm, k_norm absent).
-  - No post-attention normalization (Gemma3 only).
-  - No post-FFN normalization (Gemma3 only).
-  - layer.post_attention_layernorm is the pre-FFN norm (not post-attn).
-  - Embedding is NOT scaled by sqrt(hidden_size).
-  - LM head weight is tied to the embedding weight.
-  - gamma_offset = 0.0 (LLaMA uses w directly, not 1+w).
+The weight bin is generated from the HuggingFace model (downloaded if missing).
+The instruction bin is captured by compiling every bucket once and dumping the
+PBI ISA.  Subsequent runs simply load both bins from disk and execute — no
+HuggingFace model load, no recompile.  Tokenizer files persist under
+``llama3.2_1b_bin/Llama-3.2-1B-Instruct/`` from the first download and are read
+locally thereafter, so the script needs no network on subsequent runs.
 
-Weights:
-  - Default: llama3.2_1b_bin/weights_llama3.2_1b_hf.bin (generated from HF model if missing).
-  - --local-weights: use llama3.2_1b_bin/full_model_weights.bin instead.
+Architecture (vs Gemma3): no per-head Q/K norm, no post-attn/post-MLP norm,
+``post_attention_layernorm`` is the pre-FFN norm, embedding not sqrt-scaled,
+LM head ties to the embedding, ``gamma_offset = 0``.
 
 Usage:
   python llama3.2_1b_test.py
   python llama3.2_1b_test.py --prompt "your prompt"
-  python llama3.2_1b_test.py --dev xdma0 [--cycle 5.88]
-  python llama3.2_1b_test.py --local-weights
+  python llama3.2_1b_test.py --dev xdma0 --cycle 5.88
 """
 
 import json
@@ -39,7 +36,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from huggingface_hub import snapshot_download
 import time
 
-# This file's folder; user_dma_core.py is two folders up (repo root); that directory is added to sys.path.
+# user_dma_core.py lives at src/template/ (this file is at src/template/models/llama3.2_1b/).
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(SCRIPT_DIR)))
 
@@ -47,20 +44,16 @@ import user_dma_core
 from user_dma_core import DMA_DEVICE_H2C, TYPE, UE_FMAX_CONTEXT_SIZE, UE_VECTOR_SIZE, UE_ARGMAX_INDEX, URAM_NEAR_FULL_ELEMENTS, URAM_FULL_ELEMENTS, set_dma_device, ue_35bit_addr_shifter
 from user_dma_core import UnifiedEngine
 
-# --- BROAD PRINT SUPPRESSION FOR LIBRARIES ---
+# Toggled inside compile_instructions to suppress the per-instruction prints
+# emitted by the user_dma_core kernels during bucket capture.
 import builtins
-
 _original_print = builtins.print
 _SILENT_MODE = False
-
-def quiet_print(*args, **kwargs):
-    """Suppress prints when _SILENT_MODE is True; otherwise print normally."""
+def _quiet_print(*args, **kwargs):
     if _SILENT_MODE:
         return
     _original_print(*args, **kwargs)
-
-builtins.print = quiet_print
-# ---------------------------------------------
+builtins.print = _quiet_print
 
 def _parse_offset(val) -> int:
     """Parse offset/size from JSON: int or hex string like '0x24000000'."""
@@ -345,7 +338,14 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         self.MAX_CONTEXT_SIZE = model["max_context_size"]
         self.LAYER_SIZE = fi["num_layers"]
         self.EMBEDDING_ELEMENTS = fi["embedding_vocab"]
-        self._isa_reg_counter = 1
+        # PBI loop counters borrow ISA regs via alloc_isa_reg(). Regs 1-3 are
+        # reserved for V_CACHE_SIZE_REG / TMP_REG / ROPE_SIZE_REG (see
+        # fixed_isa_regs in config); leave reg 4 spare too. PBI ops therefore
+        # allocate counters from reg 5 onward (matches Gemma4's reservation
+        # pattern). Without this bump, a PBI loop_start would clobber
+        # V_CACHE_SIZE_REG and the decoder K/V scatter would write the wrong
+        # cache slot — see memory note gemma4_pbi_isa_reg_collision.
+        self._isa_reg_counter = 5
         fixed = self._cfg.get("fixed_isa_regs", {})
         self.V_CACHE_SIZE_REG = fixed["V_CACHE_SIZE_REG"]
         self.TMP_REG = fixed["TMP_REG"]
@@ -370,27 +370,29 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         self.tensor_init()
 
     def reset_isa_reg_counter(self) -> None:
-        """Reset the ISA register allocation counter to 1 (register 0 is hard-wired zero)."""
-        self._isa_reg_counter = 1
+        """Reset the ISA register allocation counter to 5 (regs 1-4 reserved for
+        V_CACHE_SIZE_REG/TMP_REG/ROPE_SIZE_REG and a spare; see __init__ note)."""
+        self._isa_reg_counter = 5
 
     def alloc_isa_reg(self, reset: bool = False) -> int:
         """
         Allocate the next available general-purpose ISA register.
 
-        General-purpose ISA registers are 32 bits wide: regs 0..15.
-        Register 0 is a hard-wired zero register, so allocation starts from 1.
+        General-purpose ISA registers are 32 bits wide: regs 0..15. Reg 0 is
+        hard-wired zero; regs 1-3 are reserved for V_CACHE_SIZE_REG / TMP_REG /
+        ROPE_SIZE_REG and reg 4 is spare, so PBI loop counters allocate from 5.
 
         Args:
-            reset: If True, reset the counter to 1 before allocation (default: False)
+            reset: If True, reset the counter to 5 before allocation (default: False)
 
         Returns:
-            The allocated register index (1-15)
+            The allocated register index (5-15)
 
         Raises:
-            ValueError: If all available registers (1-15) have been allocated
+            ValueError: If all available registers (5-15) have been allocated
         """
         if reset:
-            self._isa_reg_counter = 1
+            self._isa_reg_counter = 5
 
         if self._isa_reg_counter > 15:
             raise ValueError("Exceeded available ISA registers (max 15)")
@@ -415,27 +417,6 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         self.clear_capture_buffer()
         self.start_execute_from_dram(program_addr)
         self.wait_queue(timeout_s)
-
-    def write_captured_instructions_to_file(self, start_addr: int, filename: str = "captured_instructions.bin") -> None:
-        """
-        Write all captured instructions to a binary file.
-        
-        Args:
-            start_addr: DRAM address where instructions are intended to be stored (used for logging/naming if needed)
-            filename: Name of the file to write to
-        """
-        if not hasattr(self, 'capture_buffer') or not self.capture_buffer:
-            print("Warning: No captured instructions to write to file.")
-            return
-
-        all_instructions_bytes = bytearray()
-        for inst in self.capture_buffer:
-            all_instructions_bytes.extend(inst.get_bytes())
-
-        with open(filename, "wb") as f:
-            f.write(all_instructions_bytes)
-        
-        print(f"Successfully wrote {len(self.capture_buffer)} captured instructions ({len(all_instructions_bytes)} bytes) to {filename}")
 
     def load_instructions(self, bin_path: str) -> tuple[int, int]:
         """Load decoder instruction bin from file into program DRAM. Returns (start_addr, total_size)."""
@@ -806,11 +787,32 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             setattr(self, attr, addr)
 
     def weight_init(self) -> None:
-        """Initialize DRAM: load HF embedding+tokenizer, layer weights from bin, host-computed RoPE, OUTPUT_NORM/LM_HEAD from bin."""
-        model, model_dir = _ensure_hf_model(self.script_dir, self._cfg)
-        # LLaMA does NOT scale the embedding by sqrt(hidden_size)
-        embed = model.get_input_embeddings().weight.detach().cpu().to(torch.bfloat16)
-        self.embedding_weight = embed
+        """Initialize DRAM from local files only.
+
+        Embedding is read from the weight bin (already serialized there by
+        weight_bin_generate). Tokenizer is loaded from the local HF model
+        directory if it exists. The HF model itself is NEVER loaded here —
+        only weight_bin_generate touches HuggingFace.
+        """
+        # Embedding from weight bin (bf16 stored as raw bytes at token_embd_offset)
+        emb_cfg = self._cfg["special"]["embedding"]
+        emb_off = _parse_offset(emb_cfg["token_embd_offset"])
+        vocab_size = emb_cfg["vocab_size"]
+        emb_dim = emb_cfg["embedding_dim"]
+        emb_nbytes = vocab_size * emb_dim * self.bytes_per_element
+        emb_raw = self.weight_bin[emb_off : emb_off + emb_nbytes]
+        emb_u16 = np.frombuffer(emb_raw, dtype=np.uint16).copy()
+        self.embedding_weight = torch.from_numpy(emb_u16).view(torch.bfloat16).reshape(vocab_size, emb_dim)
+
+        # Tokenizer from local files only (no network)
+        model_dir = os.path.join(self.script_dir, self._cfg["paths"]["hf_model_dir"])
+        if not os.path.exists(os.path.join(model_dir, "tokenizer_config.json")):
+            raise RuntimeError(
+                f"Tokenizer files not found at {model_dir}. "
+                "First-time setup requires the HF model to be downloaded "
+                "(run weight_bin_generate to fetch it). After that, the "
+                "tokenizer files persist locally and no HF access is needed."
+            )
         self.tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
 
         LAYER_WEIGHT_SIZE = self.weight_defs["LAYER_WEIGHT_SIZE"]
@@ -933,23 +935,26 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             gflops_program, _ = self.report_flop_rate_gflops(gflops)
             print(f"Report FLOPS for program execution: {gflops_program:.2f} GFLOPS")
 
-    def compile_prefill(self, seq_len: int, layer_size: int | None = None) -> dict:
-        """Compile prefill for the given sequence length.
+    def _emit_prefill_program(self, seq_len: int, layer_size: int) -> int:
+        """Emit instructions for ONE prefill bucket (no capture-session boundary).
 
-        LLaMA differences: Q/K norm steps are skipped; post-attn and post-MLP norm
-        steps are skipped; K_DRAM/Q_DRAM are used directly for RoPE.
+        Caller must wrap this in start_capture()/stop_capture(). The emitted
+        program ends with a halt so a bucket-program can be executed as a unit.
+        Returns total_flops for this bucket.
+
+        seq_len here is the actual prefill length (i.e., bucket_size - 1, since
+        prefill processes all but the last token of the prompt). LLaMA-specific
+        differences vs Gemma3: Q/K norm steps are skipped; post-attn and post-MLP
+        norm steps are skipped; K_DRAM/Q_DRAM are used directly for RoPE.
+
+        All PBI-able ops (rms_norm, matmat, rope, flash_attention) emit
+        ``loop_start``/``loop_end`` instead of unrolled instruction streams,
+        which compresses the captured bin ~3× vs the unrolled path. PBI loop
+        counters allocate from reg 5 onwards (see __init__ — regs 1-4 reserved
+        for V_CACHE_SIZE_REG / TMP_REG / ROPE_SIZE_REG and a spare).
         """
-        if layer_size is None:
-            layer_size = self.LAYER_SIZE
-        seq_len -= 1
-        self.seq_len = seq_len
         q_seq_len = seq_len * self.group_size
         aligned_seq_len = ((q_seq_len + 63) // 64) * 64
-
-        # --- LLaMA 3.2 16 layers: compile---
-        global _SILENT_MODE
-        _SILENT_MODE = True
-        self.start_capture()
         total_flops = 0
         LAYER_WEIGHT_SIZE = self.weight_defs["LAYER_WEIGHT_SIZE"]
         for layer_idx in range(layer_size):
@@ -957,19 +962,23 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             if layer_idx != 0:
                 self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=seq_len * self.vector_length)
                 self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=seq_len * self.vector_length)
-            total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off)
+            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
+                              use_pbi=True) or 0)
 
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.vector_length, N=self.head_dim * self.group_size,
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.head_dim * self.group_size,
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.vector_length, N=self.head_dim,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_SCALE + layer_off, use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.head_dim,
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_SCALE + layer_off, use_pbi=True) or 0)
             # v_proj writes to interleaved temp (T, 512); per-head KV cache populated below.
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.vector_length, N=self.head_dim,
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.head_dim,
                 A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_V_PROJ_TEMP,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off, use_pbi=True) or 0)
 
             # LLaMA 8-head GQA: rope_hf_core(N=512) on [lo|hi]-permuted K and Q,
             # then scatter 64-dim per-head slices into per-head flash buffers and KV
@@ -992,26 +1001,28 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             rope_row = hd * 2 * bpe           # 2048 bytes per rope table row (N=512)
 
             # Phase 1: K rope in-place on LAYER0_K_DRAM (N=512, [lo|hi] layout)
-            # After this, K_DRAM[t] = [K0_lo_r..K7_lo_r(256), K0_hi_r..K7_hi_r(256)]
-            for t in range(seq_len):
-                total_flops += self.rope_hf_core(
-                    N=hd,
-                    input_dram_addr=self.LAYER0_K_DRAM + t * hd * bpe,
-                    output_dram_addr=self.LAYER0_K_DRAM + t * hd * bpe,
-                    cos_dram_addr=ROPE_WEIGHT_ADDR + t * rope_row,
-                    sin_dram_addr=ROPE_WEIGHT_ADDR + t * rope_row + hd * bpe)
+            # K layout (seq_len, head_dim) matches rope_hf_core_dram's [M, N] expectation.
+            # cos/sin contiguous within rope table row (sin = cos + N*bpe = +1024 B) ✓.
+            total_flops += self.rope_hf_core_dram(
+                M=seq_len, N=hd,
+                input_dram_addr=self.LAYER0_K_DRAM,
+                output_dram_addr=self.LAYER0_K_DRAM,
+                cos_dram_addr=ROPE_WEIGHT_ADDR,
+                sin_dram_addr=ROPE_WEIGHT_ADDR + hd * bpe,
+                use_pbi=True)
 
-            # Phase 2: Q rope in-place per 512-dim group (N=512, [lo|hi] layout)
-            # 4 groups × T tokens; group g covers Q for KV heads 2g and 2g+1
-            for g in range(qpkv):
-                for t in range(seq_len):
-                    q_t_g = self.LAYER0_Q_DRAM + t * total_q_dim * bpe + g * hd * bpe
-                    total_flops += self.rope_hf_core(
-                        N=hd,
-                        input_dram_addr=q_t_g,
-                        output_dram_addr=q_t_g,
-                        cos_dram_addr=ROPE_WEIGHT_ADDR + t * rope_row,
-                        sin_dram_addr=ROPE_WEIGHT_ADDR + t * rope_row + hd * bpe)
+            # Phase 2: Q rope in-place — Q layout (seq_len, group_size=4, head_dim=512)
+            # matches the GQA kernel's [M, group_size, N] expectation. Same cos/sin row
+            # is shared across all 4 groups per token. (Original unrolled loop was
+            # g outer, t inner; the gqa kernel is t outer, g inner — but RoPE per
+            # (t,g) is independent so loop order does not affect output.)
+            total_flops += self.rope_hf_core_dram_gqa(
+                M=seq_len, group_size=qpkv, N=hd,
+                input_dram_addr=self.LAYER0_Q_DRAM,
+                output_dram_addr=self.LAYER0_Q_DRAM,
+                cos_dram_addr=ROPE_WEIGHT_ADDR,
+                sin_dram_addr=ROPE_WEIGHT_ADDR + hd * bpe,
+                use_pbi=True)
 
             # Phase 3: Per-KV-head scatter → KV cache + flash buffers → flash_attention
             for kv_h in range(nkvh):
@@ -1081,6 +1092,7 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
                     OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_OUT_HEAD_DRAM,
                     SCRATCH_DRAM_ADDR=self.LAYER0_FLASH_SCRATCH_DRAM,
                     BIAS_DRAM_ADDR=self.LAYER0_FLASH_BIAS_DRAM,
+                    use_pbi=True,
                 )
 
                 # Assemble output into LAYER0_FLASH_OUTPUT_DRAM
@@ -1094,9 +1106,10 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
                         self.accelerator_memory_to_sram(src, 0x40000, ahd)
                         self.sram_to_accelerator_memory(0x40000, dst, ahd)
 
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.head_dim * self.group_size, N=self.vector_length,
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.head_dim * self.group_size, N=self.vector_length,
                 A_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, use_pbi=True) or 0)
 
             # LLaMA: no post-attention norm; add residual directly to o_proj output
             self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=seq_len * self.vector_length)
@@ -1105,14 +1118,19 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=seq_len * self.vector_length)
 
             # LLaMA: post_attention_layernorm IS the pre-FFN norm
-            total_flops += self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off)
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
+            total_flops += (self.rms_norm_core_dram(M=seq_len, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
+                              use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
                 A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, data_type=TYPE.IF4, silu_enable=True)
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, silu_enable=True,
+                use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.vector_length, N=self.mlp_elements,
                 A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, data_type=TYPE.IF4)
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off,
+                use_pbi=True) or 0)
             # gate × up — chunked row-by-row; seq_len*mlp_elements = 344064 elems = 688KB
             # which overflows SRAM if loaded in one shot at 0x10000/0x90000.  One row = 16KB ✓
             _bpe = self.bytes_per_element
@@ -1124,57 +1142,68 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
                 self.accelerator_memory_to_sram(_u_row, 0x90000, self.mlp_elements)
                 self.eltwise_mul_core(0x10000, 0x90000, 0x10000, self.mlp_elements)
                 self.sram_to_accelerator_memory(0x10000, _m_row, self.mlp_elements)
-            total_flops += self.quantized_matmat_core(M=seq_len, K=self.mlp_elements, N=self.vector_length,
+            total_flops += (self.matmat_mul_core(M=seq_len, K=self.mlp_elements, N=self.vector_length,
                 A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
-                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, data_type=TYPE.IF4)
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off,
+                use_pbi=True) or 0)
 
             # LLaMA: no post-FFN norm; add residual directly to down_proj output
             self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=seq_len * self.vector_length)
             self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=seq_len * self.vector_length)
             self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=seq_len * self.vector_length)
             self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=seq_len * self.vector_length)
-        self.stop_capture()
+        # Per-bucket halt so each bucket-program is independently executable.
         self.generate_instruction_halt()
-        prefill_program_addr = self.get_program_dram_addr()
-        self.write_captured_instructions_to_dram(prefill_program_addr)
-        self.allocate_program_dram(self.get_capture_instruction_size_bytes())
-        self.clear_capture_buffer()
-        _SILENT_MODE = False
-        print(f"    Prefill program start at 0x{prefill_program_addr:X} end at 0x{self.get_program_dram_addr():X}, usage: {self.get_program_dram_usage()} bytes")
+        return total_flops
 
-        return prefill_program_addr, total_flops
-        
-    def run_prefill(self, prefill_program_addr: int, prefill_seq, gflops: int = None) -> dict:
-        """
-        Run prefill for the given prefill sequence.
-        
+
+    def run_prefill(self, prefill_program_addr: int, prefill_seq, gflops: int = None,
+                    bucket_seq_len: int | None = None) -> dict:
+        """Run prefill for the given prefill sequence.
+
         Args:
             prefill_program_addr: The address of the prefill program in DRAM.
-            prefill_seq: The prefill sequence.
-            gflops: The number of GFLOPS to use for the prefill.
-        
-        Returns:
-            A dictionary containing the results of the prefill.
+            prefill_seq: The prefill sequence (full prompt; last token is the decoder's seed).
+            gflops: Total FLOP count for the prefill program (for GFLOPS reporting).
+            bucket_seq_len: If set, the prefill program was compiled for this many
+                positions and the actual sequence is padded out to that length with
+                the last-actual-token embedding. self.seq_len stays at the *actual*
+                length so the decoder starts at the correct position; padded KV
+                slots are written but never read by decode.
         """
         if prefill_seq is None:
             prefill_seq = tuple(self._cfg["default_prefill_tokens"])
-        
-        # Prefill processes all but the last token
+
+        # Prefill processes all but the last token (last token is the decoder seed)
         if len(prefill_seq) > 1:
             prefill_seq = prefill_seq[:-1]
             assert len(prefill_seq) == self.seq_len, f"Expected seq_len {self.seq_len}, but got {len(prefill_seq)}"
         else:
             raise ValueError("Prefill sequence must have at least 2 tokens.")
 
-        seq_len = len(prefill_seq)
-        q_seq_len = seq_len * self.group_size
+        actual_seq_len = len(prefill_seq)
+        if bucket_seq_len is None:
+            bucket_seq_len = actual_seq_len
+        assert bucket_seq_len >= actual_seq_len, (
+            f"bucket_seq_len={bucket_seq_len} must be >= actual_seq_len={actual_seq_len}"
+        )
+
+        q_seq_len = bucket_seq_len * self.group_size
         aligned_seq_len = ((q_seq_len + 63) // 64) * 64
 
         embedding_tensor = self.get_embedding_for_tokens(prefill_seq)
+        if bucket_seq_len > actual_seq_len:
+            # Pad with the last actual-token embedding so the bucket-program has
+            # a valid input at every position. The bucket-padded positions get
+            # computed but the decoder will only read KV at positions
+            # 0..actual_seq_len-1.
+            pad = embedding_tensor[-1:].repeat(bucket_seq_len - actual_seq_len, 1)
+            embedding_tensor = torch.cat([embedding_tensor, pad], dim=0)
         self.dma_to_accelerator_memory(self.LAYER0_INPUT_DRAM, embedding_tensor)
-        # Block-causal mask: all group_size Q copies of token t may attend to ALL
-        # group_size K copies of tokens 0..t (not just j <= i as in tril).
-        # This is correct for GQA duplication where K[t*gs+g] = K_unique[t] for all g.
+
+        # Block-causal mask sized for the bucket. Padded positions
+        # [q_seq_len:aligned_seq_len] stay -inf (the existing template behaviour).
         bias_one_group = torch.full((aligned_seq_len, aligned_seq_len), float("-inf"), dtype=torch.bfloat16)
         rows = torch.arange(aligned_seq_len).unsqueeze(1)
         cols = torch.arange(aligned_seq_len).unsqueeze(0)
@@ -1182,199 +1211,296 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
         bias_one_group.masked_fill_(valid_mask, 0.0)
         bias_one_group[:, q_seq_len:] = float("-inf")
         self.dma_to_accelerator_memory(self.LAYER0_FLASH_BIAS_DRAM, bias_one_group)
-        self.program_execute(prefill_program_addr, gflops=gflops)
+        self.program_execute(prefill_program_addr, timeout=120.0, gflops=gflops)
+        # Keep self.seq_len at the actual prefill length so the decoder starts at
+        # the right position (regardless of how much padding the bucket used).
+        self.seq_len = actual_seq_len
 
-    def compile_decoder(self, layer_size: int | None = None) -> tuple[list[int], list[int]]:
-        """Compile decoder programs for seq_len buckets; write decoder_program.bin and decoder_program.json.
-        Returns (program_sizes[8], total_flops_list[8])."""
-        if layer_size is None:
-            layer_size = self.LAYER_SIZE
-        paths_cfg = self._cfg.get("paths", {})
-        decoder_bin_rel = paths_cfg.get("decoder_program_bin", "llama3.2_1b_bin/decoder_program.bin")
-        decoder_meta_rel = paths_cfg.get("decoder_program_meta", "llama3.2_1b_bin/decoder_program.json")
-        decoder_bin_path = os.path.join(self.script_dir, decoder_bin_rel)
-        decoder_meta_path = os.path.join(self.script_dir, decoder_meta_rel)
-        os.makedirs(os.path.dirname(decoder_bin_path), exist_ok=True)
+    def _emit_decoder_program(self, seq_len: int, layer_size: int) -> int:
+        """Emit instructions for ONE decoder bucket (no capture-session boundary).
+
+        Caller must wrap this in start_capture()/stop_capture(). The emitted
+        program ends with a halt so a bucket-program can be executed as a unit.
+        Returns total_flops for this bucket. The bucket value `seq_len` is the
+        kv-context length the decoder will run against.
+
+        All PBI-able ops (rms_norm, matmat) emit loop_start/loop_end. RoPE in
+        decode uses register-indirect cos/sin via ROPE_SIZE_REG (legacy path
+        only) and decoder_attention_core has no PBI path, so those remain
+        unrolled.
+        """
+        total_flops = 0
         LAYER_WEIGHT_SIZE = self.weight_defs["LAYER_WEIGHT_SIZE"]
-        segment_instruction_counts = []
-        total_flops_list = []
+        for layer_idx in range(layer_size):
+            layer_off = layer_idx * LAYER_WEIGHT_SIZE
+            if layer_idx != 0:
+                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
+                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
+            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
+                          OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off,
+                          use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.head_dim * self.group_size,
+                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_SCALE + layer_off, use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.head_dim,
+                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_SCALE + layer_off, use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.head_dim,
+                A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_V_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off, use_pbi=True) or 0)
 
-        global _SILENT_MODE
-        _SILENT_MODE = True
-        self.clear_inst_id()
-        self.start_capture()
-        for seq_len in self._cfg["model"]["decoder_seq_len_buckets"]:
-            count_at_start = self.capture_count
-            total_flops = 0
-            for layer_idx in range(layer_size):
-                layer_off = layer_idx * LAYER_WEIGHT_SIZE
-                if layer_idx != 0:
-                    self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-                    self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_INPUT_DRAM, element_size=self.vector_length)
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_INPUT_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_PRE_NORM_GAMMA + layer_off)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.head_dim * self.group_size,
-                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_Q_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_Q_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.head_dim,
-                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_K_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_K_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.head_dim,
-                    A_DRAM_ADDR=self.LAYER0_PRE_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_V_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_V_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
+            # LLaMA 8-head GQA decoder: rope_hf_core(N=512) on [lo|hi]-permuted K and Q
+            # in-place, then scatter 64-dim per-head slices to KV cache (via
+            # V_CACHE_SIZE_REG for decode position), then decoder_attention(head_dim=64).
+            ROPE_WEIGHT_ADDR = self.DRAM_ADDR_ROPE_GLOBAL if layer_idx in self._rope_global_layers else self.DRAM_ADDR_ROPE_LOCAL
+            ahd      = self.actual_head_dim   # 64
+            nkvh     = self.num_kv_heads      # 8
+            qpkv     = self.group_size        # 4
+            bpe      = self.bytes_per_element
+            hd       = self.head_dim          # 512
+            total_q_dim = hd * qpkv           # 2048
+            half_ahd = ahd // 2               # 32
 
-                # LLaMA 8-head GQA decoder: rope_hf_core(N=512) on [lo|hi]-permuted K and Q
-                # in-place, then scatter 64-dim per-head slices to KV cache (via
-                # V_CACHE_SIZE_REG for decode position), then decoder_attention(head_dim=64).
-                ROPE_WEIGHT_ADDR = self.DRAM_ADDR_ROPE_GLOBAL if layer_idx in self._rope_global_layers else self.DRAM_ADDR_ROPE_LOCAL
-                ahd      = self.actual_head_dim   # 64
-                nkvh     = self.num_kv_heads      # 8
-                qpkv     = self.group_size        # 4
-                bpe      = self.bytes_per_element
-                hd       = self.head_dim          # 512
-                total_q_dim = hd * qpkv           # 2048
-                half_ahd = ahd // 2               # 32
+            # Step 1: K rope in-place (N=512, uses ROPE_SIZE_REG for decode position)
+            total_flops += self.rope_hf_core(
+                N=hd,
+                input_dram_addr=self.LAYER0_K_DRAM,
+                output_dram_addr=self.LAYER0_K_DRAM,
+                cos_dram_addr=ROPE_WEIGHT_ADDR,
+                sin_dram_addr=ROPE_WEIGHT_ADDR + hd * bpe,
+                rope_size_reg=self.ROPE_SIZE_REG,
+                tmp_reg=self.TMP_REG)
 
-                # Step 1: K rope in-place (N=512, uses ROPE_SIZE_REG for decode position)
+            # Step 2: Q rope in-place per 512-dim group (N=512, uses ROPE_SIZE_REG)
+            for g in range(qpkv):
                 total_flops += self.rope_hf_core(
                     N=hd,
-                    input_dram_addr=self.LAYER0_K_DRAM,
-                    output_dram_addr=self.LAYER0_K_DRAM,
+                    input_dram_addr=self.LAYER0_Q_DRAM + g * hd * bpe,
+                    output_dram_addr=self.LAYER0_Q_DRAM + g * hd * bpe,
                     cos_dram_addr=ROPE_WEIGHT_ADDR,
                     sin_dram_addr=ROPE_WEIGHT_ADDR + hd * bpe,
                     rope_size_reg=self.ROPE_SIZE_REG,
                     tmp_reg=self.TMP_REG)
 
-                # Step 2: Q rope in-place per 512-dim group (N=512, uses ROPE_SIZE_REG)
-                for g in range(qpkv):
-                    total_flops += self.rope_hf_core(
-                        N=hd,
-                        input_dram_addr=self.LAYER0_Q_DRAM + g * hd * bpe,
-                        output_dram_addr=self.LAYER0_Q_DRAM + g * hd * bpe,
-                        cos_dram_addr=ROPE_WEIGHT_ADDR,
-                        sin_dram_addr=ROPE_WEIGHT_ADDR + hd * bpe,
-                        rope_size_reg=self.ROPE_SIZE_REG,
-                        tmp_reg=self.TMP_REG)
+            # Step 3: Per-KV-head scatter K/V to cache + scatter Q → decoder_attention
+            for kv_h in range(nkvh):
+                k_cache_base = (self.LAYER0_K_ROPE_DRAM
+                                + layer_idx * self.MAX_CONTEXT_SIZE * self.k_size
+                                + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
+                v_cache_base = (self.LAYER0_V_DRAM
+                                + layer_idx * self.MAX_CONTEXT_SIZE * self.k_size
+                                + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
 
-                # Step 3: Per-KV-head scatter K/V to cache + scatter Q → decoder_attention
-                for kv_h in range(nkvh):
-                    k_cache_base = (self.LAYER0_K_ROPE_DRAM
-                                    + layer_idx * self.MAX_CONTEXT_SIZE * self.k_size
-                                    + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
-                    v_cache_base = (self.LAYER0_V_DRAM
-                                    + layer_idx * self.MAX_CONTEXT_SIZE * self.k_size
-                                    + kv_h * self.MAX_CONTEXT_SIZE * ahd * bpe)
+                # Scatter K_h_roped (64-dim) → KV cache at decode position
+                # lo→SRAM 0x10000, hi→SRAM 0x10080 (128-byte aligned slots)
+                self.accelerator_memory_to_sram(
+                    self.LAYER0_K_DRAM + kv_h * half_ahd * bpe, 0x10000, half_ahd)
+                self.accelerator_memory_to_sram(
+                    self.LAYER0_K_DRAM + (hd // 2 + kv_h * half_ahd) * bpe,
+                    0x10080, half_ahd)
+                self.generate_instruction_add_imm(
+                    self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
+                self.sram_to_accelerator_memory(0x10000, 0, half_ahd)
+                self.overwrite_instruction_with_general_register(self.TMP_REG)
+                self.generate_instruction_add_imm(
+                    self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base + half_ahd * bpe), self.TMP_REG)
+                self.sram_to_accelerator_memory(0x10080, 0, half_ahd)
+                self.overwrite_instruction_with_general_register(self.TMP_REG)
 
-                    # Scatter K_h_roped (64-dim) → KV cache at decode position
-                    # lo→SRAM 0x10000, hi→SRAM 0x10080 (128-byte aligned slots)
+                # Scatter V_h (64-dim, standard layout) → V cache at decode position
+                # v_proj output at LAYER0_FLASH_V_DRAM: [V_KV0(64)..V_KV7(64)] = 512-dim
+                self.accelerator_memory_to_sram(
+                    self.LAYER0_FLASH_V_DRAM + kv_h * ahd * bpe, 0x20000, ahd)
+                self.generate_instruction_add_imm(
+                    self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
+                self.sram_to_accelerator_memory(0x20000, 0, ahd)
+                self.overwrite_instruction_with_general_register(self.TMP_REG)
+
+                # Scatter Q_h_q (64-dim) from [lo|hi] Q_DRAM → FLASH_Q → decoder_attn
+                # KV head kv_h → Q group g = kv_h//2; sub_idx = (kv_h%2)*qpkv + q
+                g_for_kv = kv_h // 2
+                local_kv = kv_h % 2
+                q_g_addr = self.LAYER0_Q_DRAM + g_for_kv * hd * bpe
+                for q in range(qpkv):
+                    sub_idx = local_kv * qpkv + q
+                    flash_q_addr = self.LAYER0_FLASH_Q_DRAM + (kv_h * qpkv + q) * ahd * bpe
                     self.accelerator_memory_to_sram(
-                        self.LAYER0_K_DRAM + kv_h * half_ahd * bpe, 0x10000, half_ahd)
+                        q_g_addr + sub_idx * half_ahd * bpe, 0x30000, half_ahd)
                     self.accelerator_memory_to_sram(
-                        self.LAYER0_K_DRAM + (hd // 2 + kv_h * half_ahd) * bpe,
-                        0x10080, half_ahd)
-                    self.generate_instruction_add_imm(
-                        self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base), self.TMP_REG)
-                    self.sram_to_accelerator_memory(0x10000, 0, half_ahd)
-                    self.overwrite_instruction_with_general_register(self.TMP_REG)
-                    self.generate_instruction_add_imm(
-                        self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(k_cache_base + half_ahd * bpe), self.TMP_REG)
-                    self.sram_to_accelerator_memory(0x10080, 0, half_ahd)
-                    self.overwrite_instruction_with_general_register(self.TMP_REG)
+                        q_g_addr + (hd // 2 + sub_idx * half_ahd) * bpe,
+                        0x30080, half_ahd)
+                    self.sram_to_accelerator_memory(0x30000, flash_q_addr, half_ahd)
+                    self.sram_to_accelerator_memory(0x30080, flash_q_addr + half_ahd * bpe, half_ahd)
+                    total_flops += self.decoder_attention_core(
+                        head_dim=ahd,
+                        seq_len=seq_len,
+                        Q_DRAM_ADDR=flash_q_addr,
+                        K_DRAM_ADDR=k_cache_base,
+                        V_DRAM_ADDR=v_cache_base,
+                        OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM + (kv_h * qpkv + q) * ahd * bpe,
+                        IDENTITY_DRAM_ADDR=self.IDENTITY_DRAM_ADDR,
+                        SCRATCH_DRAM_ADDR=self.LAYER0_FLASH_SCRATCH_DRAM,
+                        BIAS_DRAM_ADDR=self.LAYER0_FLASH_BIAS_DRAM,
+                    )
+            total_flops += (self.matmat_mul_core(M=1, K=self.head_dim * self.group_size, N=self.vector_length,
+                A_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, use_pbi=True) or 0)
 
-                    # Scatter V_h (64-dim, standard layout) → V cache at decode position
-                    # v_proj output at LAYER0_FLASH_V_DRAM: [V_KV0(64)..V_KV7(64)] = 512-dim
-                    self.accelerator_memory_to_sram(
-                        self.LAYER0_FLASH_V_DRAM + kv_h * ahd * bpe, 0x20000, ahd)
-                    self.generate_instruction_add_imm(
-                        self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter(v_cache_base), self.TMP_REG)
-                    self.sram_to_accelerator_memory(0x20000, 0, ahd)
-                    self.overwrite_instruction_with_general_register(self.TMP_REG)
+            # LLaMA: no post-attention norm; residual directly on o_proj output
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
 
-                    # Scatter Q_h_q (64-dim) from [lo|hi] Q_DRAM → FLASH_Q → decoder_attn
-                    # KV head kv_h → Q group g = kv_h//2; sub_idx = (kv_h%2)*qpkv + q
-                    g_for_kv = kv_h // 2
-                    local_kv = kv_h % 2
-                    q_g_addr = self.LAYER0_Q_DRAM + g_for_kv * hd * bpe
-                    for q in range(qpkv):
-                        sub_idx = local_kv * qpkv + q
-                        flash_q_addr = self.LAYER0_FLASH_Q_DRAM + (kv_h * qpkv + q) * ahd * bpe
-                        self.accelerator_memory_to_sram(
-                            q_g_addr + sub_idx * half_ahd * bpe, 0x30000, half_ahd)
-                        self.accelerator_memory_to_sram(
-                            q_g_addr + (hd // 2 + sub_idx * half_ahd) * bpe,
-                            0x30080, half_ahd)
-                        self.sram_to_accelerator_memory(0x30000, flash_q_addr, half_ahd)
-                        self.sram_to_accelerator_memory(0x30080, flash_q_addr + half_ahd * bpe, half_ahd)
-                        total_flops += self.decoder_attention_core(
-                            head_dim=ahd,
-                            seq_len=seq_len,
-                            Q_DRAM_ADDR=flash_q_addr,
-                            K_DRAM_ADDR=k_cache_base,
-                            V_DRAM_ADDR=v_cache_base,
-                            OUTPUT_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM + (kv_h * qpkv + q) * ahd * bpe,
-                            IDENTITY_DRAM_ADDR=self.IDENTITY_DRAM_ADDR,
-                            SCRATCH_DRAM_ADDR=self.LAYER0_FLASH_SCRATCH_DRAM,
-                            BIAS_DRAM_ADDR=self.LAYER0_FLASH_BIAS_DRAM,
-                        )
-                total_flops += self.quantized_matmat_core(M=1, K=self.head_dim * self.group_size, N=self.vector_length,
-                    A_DRAM_ADDR=self.LAYER0_FLASH_OUTPUT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_ATTN_PROJ_SCALE + layer_off, data_type=TYPE.IF4)
+            # LLaMA: post_attention_layernorm IS the pre-FFN norm
+            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
+                          OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off,
+                          use_pbi=True) or 0)
 
-                # LLaMA: no post-attention norm; residual directly on o_proj output
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_INPUT_DRAM, sram_address=0x10000, element_size=self.vector_length)
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_ATTN_PROJ_OUTPUT_DRAM, sram_address=0x90000, element_size=self.vector_length)
-                self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, element_size=self.vector_length)
+            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.mlp_elements,
+                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, silu_enable=True,
+                use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.mlp_elements,
+                A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off,
+                use_pbi=True) or 0)
 
-                # LLaMA: post_attention_layernorm IS the pre-FFN norm
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_POST_ATTN_RESIDUAL_DRAM,
-                              OUTPUT_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_LAYER0_FFN_NORM_GAMMA + layer_off)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=0x90000, element_size=self.mlp_elements)
+            self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
+            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
 
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.mlp_elements,
-                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_GATE_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_GATE_SCALE + layer_off, data_type=TYPE.IF4, silu_enable=True)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.mlp_elements,
-                    A_DRAM_ADDR=self.LAYER0_PRE_MLP_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_UP_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_UP_SCALE + layer_off, data_type=TYPE.IF4)
+            total_flops += (self.matmat_mul_core(M=1, K=self.mlp_elements, N=self.vector_length,
+                A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off,
+                use_pbi=True) or 0)
 
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_GATE_DRAM, sram_address=0x10000, element_size=self.mlp_elements)
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_UP_DRAM, sram_address=0x90000, element_size=self.mlp_elements)
-                self.eltwise_mul_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.mlp_elements)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_MLP_MULT_DRAM, element_size=self.mlp_elements)
+            # LLaMA: no post-FFN norm; residual directly on down_proj output
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
+            self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=self.vector_length)
+            self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
+            self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
 
-                total_flops += self.quantized_matmat_core(M=1, K=self.mlp_elements, N=self.vector_length,
-                    A_DRAM_ADDR=self.LAYER0_MLP_MULT_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_QUANT + layer_off, OUTPUT_DRAM_ADDR=self.LAYER0_MLP_DOWN_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LAYER0_MLP_DOWN_SCALE + layer_off, data_type=TYPE.IF4)
+        if layer_size == self.LAYER_SIZE:
+            total_flops += (self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
+                OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA,
+                use_pbi=True) or 0)
+            total_flops += (self.matmat_mul_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
+                A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_QUANT, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
+                is_B_quantized=True, data_type=TYPE.IF4,
+                SCALE_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_SCALE, use_pbi=True) or 0)
 
-                # LLaMA: no post-FFN norm; residual directly on down_proj output
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_POST_ATTN_RESIDUAL_DRAM, sram_address=0x10000, element_size=self.vector_length)
-                self.accelerator_memory_to_sram(accelerator_dram_address=self.LAYER0_MLP_DOWN_DRAM, sram_address=0x90000, element_size=self.vector_length)
-                self.eltwise_add_core(vector_A_sram_start_addr=0x10000, vector_B_sram_start_addr=0x90000, vector_C_sram_wb_addr=0x10000, element_size=self.vector_length)
-                self.sram_to_accelerator_memory(sram_address=0x10000, accelerator_dram_address=self.LAYER0_OUTPUT_DRAM, element_size=self.vector_length)
+        # Per-bucket halt so each bucket-program is independently executable.
+        self.generate_instruction_halt()
+        return total_flops
 
-            if layer_size == self.LAYER_SIZE:
-                total_flops += self.rms_norm_core_dram(M=1, N=self.vector_length, A_DRAM_ADDR=self.LAYER0_OUTPUT_DRAM,
-                    OUTPUT_DRAM_ADDR=self.OUTPUT_NORM_DRAM, GAMMA_DRAM_ADDR=self.DRAM_ADDR_OUTPUT_NORM_GAMMA)
-                total_flops += self.quantized_matmat_core(M=1, K=self.vector_length, N=self.EMBEDDING_ELEMENTS,
-                    A_DRAM_ADDR=self.OUTPUT_NORM_DRAM, B_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_QUANT, OUTPUT_DRAM_ADDR=self.LOGITS_DRAM,
-                    SCALE_DRAM_ADDR=self.DRAM_ADDR_LM_HEAD_SCALE, data_type=TYPE.IF4)
+    def compile_instructions(self, layer_size: int | None = None) -> dict:
+        """Compile a UNIFIED instruction bin holding all prefill buckets followed
+        by all decoder buckets in one capture session, then write a single
+        ``llama3.2_1b_instruction.bin`` and matching ``.json`` meta to disk.
 
-            self.generate_instruction_halt()
-            segment_instruction_counts.append(self.capture_count - count_at_start)
-            total_flops_list.append(total_flops)
+        If the bin + meta already exist on disk, this is a no-op: it just loads
+        the meta and returns it. That way subsequent runs need no HF access and
+        no recompile — they DMA the bin into program DRAM and run.
+
+        Returns the meta dict:
+          {
+            "prefill_buckets":        [int],   # max-seq lengths
+            "prefill_program_sizes":  [bytes], # per-bucket byte sizes within the bin
+            "prefill_total_flops":    [int],
+            "decoder_buckets":        [int],
+            "decoder_program_sizes":  [bytes],
+            "decoder_total_flops":    [int],
+          }
+        """
+        if layer_size is None:
+            layer_size = self.LAYER_SIZE
+
+        paths_cfg = self._cfg.get("paths", {})
+        bin_rel  = paths_cfg.get("instruction_bin",  "llama3.2_1b_bin/llama3.2_1b_instruction.bin")
+        meta_rel = paths_cfg.get("instruction_meta", "llama3.2_1b_bin/llama3.2_1b_instruction.json")
+        bin_path  = os.path.join(self.script_dir, bin_rel)
+        meta_path = os.path.join(self.script_dir, meta_rel)
+
+        if os.path.exists(bin_path) and os.path.exists(meta_path):
+            with open(meta_path) as f:
+                meta = json.load(f)
+            print(f"Instruction bin found, skipping compile: {bin_path}")
+            return meta
+
+        os.makedirs(os.path.dirname(bin_path), exist_ok=True)
+        prefill_buckets = self._cfg["model"]["prefill_seq_len_buckets"]
+        decoder_buckets = self._cfg["model"]["decoder_seq_len_buckets"]
+
+        global _SILENT_MODE
+        _SILENT_MODE = True
+        self.clear_inst_id()
+        self.start_capture()
+
+        prefill_program_sizes: list[int] = []
+        prefill_total_flops:   list[int] = []
+        for bucket in prefill_buckets:
+            count_at_start = self.capture_count
+            flops = self._emit_prefill_program(seq_len=bucket - 1, layer_size=layer_size)
+            prefill_program_sizes.append((self.capture_count - count_at_start) * 32)
+            prefill_total_flops.append(flops)
+
+        decoder_program_sizes: list[int] = []
+        decoder_total_flops:   list[int] = []
+        for bucket in decoder_buckets:
+            count_at_start = self.capture_count
+            flops = self._emit_decoder_program(seq_len=bucket, layer_size=layer_size)
+            decoder_program_sizes.append((self.capture_count - count_at_start) * 32)
+            decoder_total_flops.append(flops)
+
         self.stop_capture()
         _SILENT_MODE = False
-        all_programs_bytes = bytearray()
+
+        # Sanity check: ensure capture didn't hit user_dma_core's
+        # MAX_DECODER_INSTRUCTIONS cap (768 MiB). The capture buffer silently
+        # drops instructions past that, which corrupts later bucket offsets and
+        # produces garbage output at runtime. If this fires, shrink the bucket
+        # list or move to PBI to compress the captured instruction count.
+        from user_dma_core import MAX_DECODER_INSTRUCTIONS
+        if self.capture_count >= MAX_DECODER_INSTRUCTIONS:
+            raise RuntimeError(
+                f"Capture hit MAX_DECODER_INSTRUCTIONS cap "
+                f"({MAX_DECODER_INSTRUCTIONS} instructions = "
+                f"{MAX_DECODER_INSTRUCTIONS * 32 / 2**20:.0f} MiB). "
+                f"Captured {self.capture_count} instructions = "
+                f"{self.capture_count * 32 / 2**20:.0f} MiB. Decoder buckets "
+                f"and any later prefill buckets will have been truncated. "
+                f"Shrink prefill_seq_len_buckets or enable PBI to compress."
+            )
+
+        all_bytes = bytearray()
         for inst in self.capture_buffer:
-            all_programs_bytes.extend(inst.get_bytes())
-        with open(decoder_bin_path, "wb") as f:
-            f.write(all_programs_bytes)
-        program_sizes = [c * 32 for c in segment_instruction_counts]
-        with open(decoder_meta_path, "w") as f:
-            json.dump({"instruction_counts": segment_instruction_counts, "program_sizes": program_sizes, "total_flops": total_flops_list}, f, indent=0)
+            all_bytes.extend(inst.get_bytes())
+        with open(bin_path, "wb") as f:
+            f.write(all_bytes)
+
+        meta = {
+            "prefill_buckets":       prefill_buckets,
+            "prefill_program_sizes": prefill_program_sizes,
+            "prefill_total_flops":   prefill_total_flops,
+            "decoder_buckets":       decoder_buckets,
+            "decoder_program_sizes": decoder_program_sizes,
+            "decoder_total_flops":   decoder_total_flops,
+        }
+        with open(meta_path, "w") as f:
+            json.dump(meta, f, indent=0)
         self.clear_capture_buffer()
-        print(f"Decoder programs: {len(segment_instruction_counts)} segments written to {decoder_bin_path} ({len(all_programs_bytes)} bytes)")
-        return program_sizes, total_flops_list
+        print(f"Instruction bin written: {bin_path} "
+              f"({len(all_bytes)} bytes, {len(prefill_buckets)} prefill + {len(decoder_buckets)} decoder buckets)")
+        return meta
 
     def run_decoder(self, decoder_program_sizes: list[int], decoder_base_addr: int, token_id: int, gflops_per_token: list[int] | None = None) -> dict:
         """Run decode loop. seq_len capped at MAX_CONTEXT_SIZE. Breaks on LLaMA EOS/EOT tokens."""
@@ -1387,6 +1513,9 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
 
         global _SILENT_MODE
         max_seq_len = self.MAX_CONTEXT_SIZE
+        decoded_count = 0
+        per_token_times: list[float] = []
+        decode_loop_start = time.perf_counter()
         while self.seq_len < max_seq_len:
             _SILENT_MODE = True
             timer_start = time.perf_counter()
@@ -1400,26 +1529,59 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             # ROPE_SIZE_REG:    decode_pos × head_dim × 2 × bpe (N=512 rope row = 2048B)
             _kv_stride  = self.actual_head_dim * self.bytes_per_element  # 128 bytes/position
             _rope_row   = self.head_dim * 2 * self.bytes_per_element     # 2048 bytes/position
+            _t0 = time.perf_counter()
             self.isa_add_set_core(self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter((self.seq_len - 1) * _kv_stride))
             self.isa_add_set_core(self.ROPE_SIZE_REG,    ue_35bit_addr_shifter((self.seq_len - 1) * _rope_row))
+            _t_reg = time.perf_counter()
 
             embedding_tensor = self.get_embedding_for_tokens([token_id])
             self.dma_to_accelerator_memory(self.LAYER0_INPUT_DRAM, embedding_tensor)
+            _t_emb = time.perf_counter()
 
             bias_host = torch.full((1, aligned_seq_len), -1e36, dtype=torch.bfloat16)
             bias_host[0, :self.seq_len] = 0.0
             self.dma_to_accelerator_memory(self.LAYER0_FLASH_BIAS_DRAM, bias_host)
+            _t_bias = time.perf_counter()
 
             self.start_execute_from_dram(prog_addr)
             self.wait_queue(10.0)
+            _t_exec = time.perf_counter()
+            _fpga_us = self.report_latency_in_us()  # FPGA cycle counter * clock period
             token_id = self.get_arg_max_index()
             token_char = self.tokenizer.decode([token_id])
+            _t_end = time.perf_counter()
+            if decoded_count < 5 or decoded_count % 20 == 0:
+                _original_print(f"  [decode#{decoded_count} pos={self.seq_len}] "
+                                f"reg={1e3*(_t_reg-_t0):.1f}ms "
+                                f"emb={1e3*(_t_emb-_t_reg):.1f}ms "
+                                f"bias={1e3*(_t_bias-_t_emb):.1f}ms "
+                                f"exec(wall)={1e3*(_t_exec-_t_bias):.1f}ms "
+                                f"FPGA={_fpga_us/1e3:.1f}ms "
+                                f"argmax+dec={1e3*(_t_end-_t_exec):.1f}ms "
+                                f"total={1e3*(_t_end-_t0):.1f}ms")
+            per_token_times.append(time.perf_counter() - timer_start)
+            decoded_count += 1
             _SILENT_MODE = False
             if token_id in _llama_stop_tokens:
                 print(f"\nStop token {token_id} reached.")
                 break
             print(token_char, end="", flush=True)
-        return self.seq_len
+        decode_elapsed = time.perf_counter() - decode_loop_start
+        tps = decoded_count / decode_elapsed if decode_elapsed > 0 else 0.0
+        avg_ms = (sum(per_token_times) / len(per_token_times) * 1000.0) if per_token_times else 0.0
+        print(f"\n--- Decode benchmark ---")
+        print(f"  Tokens decoded : {decoded_count}")
+        print(f"  Elapsed        : {decode_elapsed:.3f} s")
+        print(f"  Throughput     : {tps:.3f} tokens/s")
+        print(f"  Avg per token  : {avg_ms:.2f} ms")
+        return {
+            "decoded_count": decoded_count,
+            "seq_len": self.seq_len,
+            "decode_elapsed_s": decode_elapsed,
+            "tokens_per_second": tps,
+            "avg_per_token_ms": avg_ms,
+            "per_token_times": per_token_times,
+        }
         
 # -----------------------------------------------------------------------------
 # Main
@@ -1427,22 +1589,21 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Llama-3.2-1B prefill + decode on accelerator.")
-    parser.add_argument("--prompt", type=str, default=None, help="Text prompt: tokenizer encodes this to prefill_seq (overrides default)")
-    parser.add_argument("--local-weights", action="store_true", help="Use llama3.2_1b_bin/full_model_weights.bin instead of generated weights_llama3.2_1b_hf.bin")
-    parser.add_argument('--dev', type=str, default='xdma0',
-                        help='DMA device name (e.g., xdma0, xdma1). Default: xdma0')
-    parser.add_argument('--cycle', type=float, default=1/0.17,
-                        help='Clock cycle time in nanoseconds (default: ~5.88ns)')
+    parser.add_argument("--prompt", type=str, default=None,
+                        help="Text prompt; tokenized with the model's chat template. "
+                             "Overrides the default prompt from the config.")
+    parser.add_argument("--dev", type=str, default="xdma0",
+                        help="DMA device name (e.g. xdma0). Default: xdma0.")
+    parser.add_argument("--cycle", type=float, default=1/0.17,
+                        help="Clock cycle time in nanoseconds. Default: ~5.88 ns.")
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    if args.local_weights:
-        weights_bin_rel = "llama3.2_1b_bin/full_model_weights.bin"
-    else:
-        weights_bin_rel = "llama3.2_1b_bin/weights_llama3.2_1b_hf.bin"
-        weights_bin_full = os.path.join(script_dir, weights_bin_rel)
-        if not os.path.exists(weights_bin_full):
-            weight_bin_generate(script_dir=script_dir, output_path=weights_bin_full)
+    weights_bin_rel = "llama3.2_1b_bin/weights_llama3.2_1b_hf.bin"
+    weights_bin_full = os.path.join(script_dir, weights_bin_rel)
+    if not os.path.exists(weights_bin_full):
+        # First-time setup: download the HF model and produce the weight bin.
+        weight_bin_generate(script_dir=script_dir, output_path=weights_bin_full)
 
     set_dma_device(args.dev)
     global DMA_DEVICE_H2C, DMA_DEVICE_C2H, DMA_DEVICE_USER
@@ -1471,39 +1632,66 @@ def main():
     else:
         prefill_seq = tuple(cfg["default_prefill_tokens"])
 
-    print(f"\n--- Compiling ---")
+    # === Unified instruction bin: compile-once cached on disk, no recompile on rerun ===
+    print(f"\n--- Compiling instruction bin (if not cached) ---")
     timer = time.perf_counter()
-    prefill_program_addr, gflops_prefill = ue.compile_prefill(seq_len=len(prefill_seq))
-    print(f"Prefill compile done in {time.perf_counter() - timer:.2f} seconds, start decoder compile...")
-    decoder_bin_path = os.path.join(script_dir, "llama3.2_1b_bin", "decoder_program.bin")
-    decoder_meta_path = os.path.join(script_dir, "llama3.2_1b_bin", "decoder_program.json")
-    if os.path.exists(decoder_bin_path) and os.path.exists(decoder_meta_path):
-        with open(decoder_meta_path, "r") as f:
-            meta = json.load(f)
-        if "instruction_counts" in meta:
-            decoder_program_sizes = [c * 32 for c in meta["instruction_counts"]]
-        else:
-            decoder_program_sizes = meta["program_sizes"]
-        gflops_per_token = meta["total_flops"]
-        print(f"Decoder bin found, skipped compile ({time.perf_counter() - timer:.2f}s).")
-    else:
-        timer_dec = time.perf_counter()
-        decoder_program_sizes, gflops_per_token = ue.compile_decoder()
-        print(f"Decoder compile done in {time.perf_counter() - timer_dec:.2f} seconds.")
-    decoder_base_addr, _ = ue.load_instructions(decoder_bin_path)
+    inst_meta = ue.compile_instructions()
+    print(f"Instruction bin ready in {time.perf_counter() - timer:.2f}s")
 
-    print(f"\n--- Starting prefill ---")
+    # Load the unified bin into program DRAM at a single base address.
+    inst_bin_path = os.path.join(script_dir, cfg["paths"]["instruction_bin"])
+    inst_base_addr, _ = ue.load_instructions(inst_bin_path)
+
+    # Build absolute program addresses for each prefill and decoder bucket from
+    # the meta's program_sizes (cumulative offsets within the single bin).
+    prefill_buckets       = inst_meta["prefill_buckets"]
+    prefill_program_sizes = inst_meta["prefill_program_sizes"]
+    prefill_total_flops   = inst_meta["prefill_total_flops"]
+    decoder_buckets       = inst_meta["decoder_buckets"]
+    decoder_program_sizes = inst_meta["decoder_program_sizes"]
+    decoder_total_flops   = inst_meta["decoder_total_flops"]
+
+    # Prefill base = inst_base_addr; decoder base = inst_base_addr + sum(prefill_program_sizes)
+    prefill_base_addr = inst_base_addr
+    decoder_base_addr = inst_base_addr + sum(prefill_program_sizes)
+
+    # Pick smallest prefill bucket that fits actual_seq_len = len(prompt) - 1
+    actual_seq_len = len(prefill_seq) - 1
+    try:
+        bucket_idx = next(i for i, b in enumerate(prefill_buckets) if b - 1 >= actual_seq_len)
+    except StopIteration:
+        raise RuntimeError(
+            f"Prompt too long: actual_seq_len={actual_seq_len} > largest prefill bucket "
+            f"({prefill_buckets[-1]}-1={prefill_buckets[-1]-1}). Add a bigger bucket to config."
+        )
+    bucket_seq_len = prefill_buckets[bucket_idx] - 1
+    prefill_program_addr = prefill_base_addr + sum(prefill_program_sizes[:bucket_idx])
+    gflops_prefill = prefill_total_flops[bucket_idx]
+
+    print(f"\n--- Starting prefill (actual {actual_seq_len} tokens, bucket {prefill_buckets[bucket_idx]} = seq_len {bucket_seq_len}) ---")
     print(f"Prompt tokens ({len(prefill_seq)}): {prefill_seq}")
-    timer=time.perf_counter()
-    ue.run_prefill(prefill_program_addr, prefill_seq=prefill_seq, gflops=gflops_prefill)
+    print(f"Prompt text: {ue.tokenizer.decode(prefill_seq, skip_special_tokens=False)!r}")
+    ue.seq_len = actual_seq_len  # required by run_prefill's assert
+    timer = time.perf_counter()
+    ue.run_prefill(prefill_program_addr, prefill_seq=prefill_seq, gflops=gflops_prefill,
+                   bucket_seq_len=bucket_seq_len)
     latency_prefill = time.perf_counter() - timer
     print(f"Prefill execute done in {latency_prefill:.2f} seconds, start decoding...\n")
 
     print(f"\n--- Starting decoder ---")
-    timer=time.perf_counter()
-    token_cnt_decoded = ue.run_decoder(decoder_program_sizes, decoder_base_addr, token_id=prefill_seq[-1], gflops_per_token=gflops_per_token)
+    timer = time.perf_counter()
+    decode_stats = ue.run_decoder(decoder_program_sizes, decoder_base_addr, token_id=prefill_seq[-1], gflops_per_token=decoder_total_flops)
     latency_decoder = time.perf_counter() - timer
-    print(f"\nDecoder done in {latency_prefill + latency_decoder:.2f} seconds, total {token_cnt_decoded} tokens.")
+    if isinstance(decode_stats, dict):
+        decoded_count = decode_stats.get("decoded_count", 0)
+        final_seq_len = decode_stats.get("seq_len", 0)
+        tps_wall = decoded_count / latency_decoder if latency_decoder > 0 else 0.0
+        print(f"\nDecoder done in {latency_prefill + latency_decoder:.2f} seconds "
+              f"(prefill {latency_prefill:.2f}s + decode {latency_decoder:.2f}s), "
+              f"decoded {decoded_count} tokens, final seq_len {final_seq_len}.")
+        print(f"Decode throughput (wall-clock): {tps_wall:.3f} tokens/s")
+    else:
+        print(f"\nDecoder done in {latency_prefill + latency_decoder:.2f} seconds, total {decode_stats} tokens.")
     print("Llama-3.2-1B test ends.")
 
 if __name__ == "__main__":
