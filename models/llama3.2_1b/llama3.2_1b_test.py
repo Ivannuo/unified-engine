@@ -35,6 +35,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from huggingface_hub import snapshot_download
 import time
+import threading
 
 # user_dma_core.py lives at src/template/ (this file is at src/template/models/llama3.2_1b/).
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1529,36 +1530,20 @@ class Llama32_1b_UnifiedEngine(UnifiedEngine):
             # ROPE_SIZE_REG:    decode_pos × head_dim × 2 × bpe (N=512 rope row = 2048B)
             _kv_stride  = self.actual_head_dim * self.bytes_per_element  # 128 bytes/position
             _rope_row   = self.head_dim * 2 * self.bytes_per_element     # 2048 bytes/position
-            _t0 = time.perf_counter()
             self.isa_add_set_core(self.V_CACHE_SIZE_REG, ue_35bit_addr_shifter((self.seq_len - 1) * _kv_stride))
             self.isa_add_set_core(self.ROPE_SIZE_REG,    ue_35bit_addr_shifter((self.seq_len - 1) * _rope_row))
-            _t_reg = time.perf_counter()
 
             embedding_tensor = self.get_embedding_for_tokens([token_id])
             self.dma_to_accelerator_memory(self.LAYER0_INPUT_DRAM, embedding_tensor)
-            _t_emb = time.perf_counter()
 
             bias_host = torch.full((1, aligned_seq_len), -1e36, dtype=torch.bfloat16)
             bias_host[0, :self.seq_len] = 0.0
             self.dma_to_accelerator_memory(self.LAYER0_FLASH_BIAS_DRAM, bias_host)
-            _t_bias = time.perf_counter()
 
             self.start_execute_from_dram(prog_addr)
             self.wait_queue(10.0)
-            _t_exec = time.perf_counter()
-            _fpga_us = self.report_latency_in_us()  # FPGA cycle counter * clock period
             token_id = self.get_arg_max_index()
             token_char = self.tokenizer.decode([token_id])
-            _t_end = time.perf_counter()
-            if decoded_count < 5 or decoded_count % 20 == 0:
-                _original_print(f"  [decode#{decoded_count} pos={self.seq_len}] "
-                                f"reg={1e3*(_t_reg-_t0):.1f}ms "
-                                f"emb={1e3*(_t_emb-_t_reg):.1f}ms "
-                                f"bias={1e3*(_t_bias-_t_emb):.1f}ms "
-                                f"exec(wall)={1e3*(_t_exec-_t_bias):.1f}ms "
-                                f"FPGA={_fpga_us/1e3:.1f}ms "
-                                f"argmax+dec={1e3*(_t_end-_t_exec):.1f}ms "
-                                f"total={1e3*(_t_end-_t0):.1f}ms")
             per_token_times.append(time.perf_counter() - timer_start)
             decoded_count += 1
             _SILENT_MODE = False
@@ -1635,7 +1620,19 @@ def main():
     # === Unified instruction bin: compile-once cached on disk, no recompile on rerun ===
     print(f"\n--- Compiling instruction bin (if not cached) ---")
     timer = time.perf_counter()
-    inst_meta = ue.compile_instructions()
+    _compile_done = threading.Event()
+    def _compile_heartbeat():
+        # Bypass _quiet_print: compile_instructions() flips _SILENT_MODE=True
+        # so the regular print() is swallowed during compile.
+        while not _compile_done.wait(10.0):
+            _original_print(f"  ... still compiling ({time.perf_counter() - timer:.0f}s elapsed)", flush=True)
+    _hb_thread = threading.Thread(target=_compile_heartbeat, daemon=True)
+    _hb_thread.start()
+    try:
+        inst_meta = ue.compile_instructions()
+    finally:
+        _compile_done.set()
+        _hb_thread.join()
     print(f"Instruction bin ready in {time.perf_counter() - timer:.2f}s")
 
     # Load the unified bin into program DRAM at a single base address.
